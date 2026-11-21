@@ -37,8 +37,10 @@ final class UsageProvider: ObservableObject {
         self.roundTimeout = roundTimeout
         if let cacheURL, let data = try? Data(contentsOf: cacheURL),
             let cache = try? JSONDecoder().decode(UsageCache.self, from: data), cache.version == 2 {
-            for usage in cache.usages where Self.providerOrder.contains(usage.provider)
+            for var usage in cache.usages where Self.providerOrder.contains(usage.provider)
                 && usage.hasLastObservation {
+                // Readings cached before the fix would show the made-up session until refreshed.
+                usage.windows.removeAll(where: Self.isUnmeasuredClaudeSession)
                 lastGood[usage.provider] = usage
             }
             if cache.notices?["gemini"] == ProviderUsage.geminiMigrationNotice {
@@ -247,12 +249,23 @@ final class UsageProvider: ObservableObject {
         try? data.write(to: cacheURL, options: .atomic)
     }
     nonisolated static func fetch(provider: String, cli: String) async -> UsageFetchResult {
+        if provider == "claude" {
+            // Reading Claude Code's /usage screen directly takes ~2 s; codexbar takes ~31 s.
+            do {
+                let result = decode(try await ClaudeUsageReader.read(), provider: provider, now: Date())
+                if result.usage != nil { return result }
+            } catch is CancellationError {
+                return UsageFetchResult(provider: provider, issue: "조회 취소됨")
+            } catch {}
+        }
         // 0.82 Auto reads native Codex OAuth, not an arbitrary browser account.
         var args = ["usage", "--provider", provider, "--json-only"]
         if provider == "claude" { args += ["--source", "cli"] }
         do {
             let output = try await UsageProcess.run(cli: cli, args: args, timeout: provider == "antigravity" ? 35 : 40)
-            return decode(output.data, provider: provider, now: Date())
+            var result = decode(output.data, provider: provider, now: Date())
+            if provider == "claude" { result.usage?.windows.removeAll(where: isUnmeasuredClaudeSession) }
+            return result
         } catch is CancellationError {
             return UsageFetchResult(provider: provider, issue: "조회 취소됨")
         } catch let error as UsageProcess.Failure {
@@ -260,6 +273,12 @@ final class UsageProvider: ObservableObject {
         } catch {
             return UsageFetchResult(provider: provider, issue: "조회기를 실행할 수 없음")
         }
+    }
+    /// codexbar 0.82 fills Claude's session slot from the weekly bar when the plan has no
+    /// five-hour limit (its /usage screen has no "Current session" block). A five-hour window
+    /// that is really there always says when it resets; this one never does.
+    nonisolated static func isUnmeasuredClaudeSession(_ window: ProviderUsage.WindowDisplay) -> Bool {
+        window.id == "claude-primary" && window.resetsAt == nil && window.resetDescription == nil
     }
     nonisolated static func decode(_ data: Data, provider: String, now: Date) -> UsageFetchResult {
         var failure: String?
