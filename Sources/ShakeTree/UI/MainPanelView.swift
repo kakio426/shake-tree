@@ -130,24 +130,46 @@ private struct CompactSystemView: View {
 
 struct CompactUsageView: View {
     @ObservedObject var model: AppModel
-    struct SummarySnapshot: Equatable {
-        let window: ProviderUsage.WindowDisplay
-        let isCurrent: Bool
-    }
-    static func summaryWindow(_ usage: ProviderUsage, at now: Date) -> ProviderUsage.WindowDisplay? {
-        usage.windows.filter { usage.canShow($0, at: now) }.max { $0.usedPercent < $1.usedPercent }
-    }
-    static func summarySnapshot(_ usage: ProviderUsage, at now: Date) -> SummarySnapshot? {
-        if usage.issue == nil, let current = summaryWindow(usage, at: now) {
-            return SummarySnapshot(window: current, isCurrent: true)
+    struct QuotaRow: Identifiable, Equatable {
+        let id: String
+        let label: String
+        let remaining: Double
+        let presentation: ProviderUsage.WindowPresentation
+        var isCurrent: Bool { presentation == .current }
+        var barFraction: Double { remaining / 100 }
+        var displayLabel: String {
+            (isCurrent ? "" : "이전 · ") + label
         }
-        guard usage.fetchedAt != nil else { return nil }
-        let windows = usage.windows.filter { $0.resetsAt.map { $0 > now } ?? true }
-        guard let previous = (windows.isEmpty ? usage.windows : windows).max(by: { $0.usedPercent < $1.usedPercent }) else {
-            return nil
-        }
-        return SummarySnapshot(window: previous, isCurrent: false)
     }
+    static func quotaRows(_ usage: ProviderUsage, at now: Date) -> [QuotaRow] {
+        guard usage.hasLastObservation else { return [] }
+        let windows = usage.provider == "claude"
+            ? usage.claudeSharedWindows + usage.claudeScopedWindows
+            : usage.windows + usage.sparkWindows
+        let sparkIDs = Set(usage.sparkWindows.map(\.id))
+        var seen = Set<String>()
+        return windows.compactMap { window in
+            guard window.usedPercent.isFinite, (0...100).contains(window.usedPercent),
+                  seen.insert(window.id).inserted else { return nil }
+            let scope: String?
+            if usage.provider == "claude" {
+                scope = usage.isClaudeSharedWindow(window) ? "공통" : usage.claudeScopeTitle(window)
+            } else if sparkIDs.contains(window.id) {
+                scope = "Spark"
+            } else {
+                scope = usage.displayGroup(window.group).map {
+                    $0 == ProviderUsage.externalSharedGroupTitle ? "외부 모델" : $0
+                }
+            }
+            return QuotaRow(id: window.id,
+                            label: [scope, window.label].compactMap { $0 }.joined(separator: " · "),
+                            remaining: 100 - window.usedPercent,
+                            presentation: usage.windowPresentation(window, at: now))
+        }
+    }
+    private static let quotaRowHeight: CGFloat = 26
+    private static let quotaRowSpacing: CGFloat = 2
+
     var body: some View {
         TimelineView(.periodic(from: .now, by: model.usage.isRefreshing ? 15 : 60)) { context in
             VStack(alignment: .leading, spacing: 1) {
@@ -165,18 +187,28 @@ struct CompactUsageView: View {
                     }
                     .buttonStyle(.plain).accessibilityLabel(model.usage.isRefreshing ? "사용량 조회 취소" : "사용량 새로고침")
                 }
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                    ForEach(UsageGridView.visibleUsages(model.usage.usages)) { usage in
-                        summaryCard(usage, now: context.date)
+                let providers = UsageGridView.visibleUsages(model.usage.usages)
+                let cards = providers.map { ($0, Self.quotaRows($0, at: context.date)) }
+                Grid(alignment: .topLeading, horizontalSpacing: 8, verticalSpacing: 6) {
+                    ForEach(Array(stride(from: 0, to: cards.count, by: 2)), id: \.self) { index in
+                        let end = min(index + 2, cards.count)
+                        let rowCount = max(1, cards[index..<end].map { $0.1.count }.max() ?? 0)
+                        GridRow(alignment: .top) {
+                            summaryCard(cards[index].0, rows: cards[index].1, rowCount: rowCount, now: context.date)
+                            if index + 1 < end {
+                                summaryCard(cards[index + 1].0, rows: cards[index + 1].1, rowCount: rowCount, now: context.date)
+                            } else {
+                                Color.clear.frame(maxWidth: .infinity).frame(height: 0).accessibilityHidden(true)
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    private func summaryCard(_ usage: ProviderUsage, now: Date) -> some View {
-        let snapshot = Self.summarySnapshot(usage, at: now)
-        return Button { model.openDetails(.usage(usage.provider)) } label: {
-            VStack(alignment: .leading, spacing: 5) {
+    private func summaryCard(_ usage: ProviderUsage, rows: [QuotaRow], rowCount: Int, now: Date) -> some View {
+        Button { model.openDetails(.usage(usage.provider)) } label: {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
                     Text(usage.displayName).font(Theme.cardTitle).lineLimit(1)
                     if usage.issue != nil && !usage.isNotice {
@@ -185,37 +217,47 @@ struct CompactUsageView: View {
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.right").font(.system(size: 7)).foregroundStyle(.tertiary)
                 }
-                if let snapshot {
-                    let window = snapshot.window
-                    let remaining = 100 - window.usedPercent
-                    let color = snapshot.isCurrent ? Theme.gaugeColor(remainingPercent: remaining) : Color.secondary
-                    HStack(spacing: 3) {
-                        Text((snapshot.isCurrent ? "" : "이전 값 · ") + context(usage, window))
-                            .font(Theme.micro).foregroundStyle(.secondary)
-                            .lineLimit(1).minimumScaleFactor(0.8)
-                        Spacer(minLength: 0)
-                        Text(Theme.remainingText(remaining)).font(Theme.captionStrong)
-                            .foregroundStyle(color).fixedSize()
+                .frame(height: 15)
+                VStack(alignment: .leading, spacing: Self.quotaRowSpacing) {
+                    if rows.isEmpty {
+                        Text(usage.refreshState.isPending ? "백그라운드 확인 중" : "재조회 필요")
+                            .font(Theme.caption).foregroundStyle(.secondary)
+                            .frame(height: Self.quotaRowHeight, alignment: .topLeading)
+                    } else {
+                        ForEach(rows) { quotaRow($0) }
                     }
-                    ThinProgressBar(value: remaining / 100, color: color)
-                        .opacity(snapshot.isCurrent ? 1 : 0.45).frame(height: 4)
-                } else {
-                    Text(usage.refreshState.isPending ? "백그라운드 확인 중" : "재조회 필요")
-                        .font(Theme.caption).foregroundStyle(.secondary)
-                    Capsule().fill(Color.secondary.opacity(0.15)).frame(height: 4)
                 }
+                .frame(minHeight: CGFloat(rowCount) * Self.quotaRowHeight
+                       + CGFloat(rowCount - 1) * Self.quotaRowSpacing, alignment: .topLeading)
             }
-            .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help((usage.lastObservationText(at: now) ?? "아직 조회 전") + " · 이전 값은 회색으로 표시 · 눌러서 전체 한도 확인")
     }
-    private func context(_ usage: ProviderUsage, _ window: ProviderUsage.WindowDisplay) -> String {
-        let group = usage.displayGroup(window.group).map { $0 == ProviderUsage.externalSharedGroupTitle ? "외부 모델" : $0 }
-        return [group, window.label].compactMap { $0 }.joined(separator: " · ")
+    private func quotaRow(_ row: QuotaRow) -> some View {
+        let color = row.isCurrent ? Theme.gaugeColor(remainingPercent: row.remaining) : Color.secondary
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 3) {
+                Text(row.displayLabel).font(Theme.micro).foregroundStyle(.secondary)
+                    .lineLimit(2).minimumScaleFactor(0.85)
+                Spacer(minLength: 0)
+                Text(Theme.remainingText(row.remaining)).font(Theme.captionStrong)
+                    .foregroundStyle(color).fixedSize()
+            }
+            .frame(height: 20, alignment: .center)
+            ThinProgressBar(value: row.barFraction, color: color, height: 4)
+                .opacity(row.isCurrent ? 1 : 0.55)
+                .accessibilityHidden(true)
+        }
+        .frame(height: Self.quotaRowHeight, alignment: .top)
+        .accessibilityElement(children: .combine)
+        .help(row.presentation == .resetPassed ? row.label + " · 리셋 후 재조회 필요" : row.displayLabel)
     }
+
 }
 
 struct AwakeStatusView: View {

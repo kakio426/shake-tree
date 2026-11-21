@@ -51,11 +51,12 @@ struct ProviderUsage: Sendable, Identifiable, Codable, Equatable {
     var fetchedAt: Date? = nil
     var windows: [WindowDisplay] = []
     var sparkWindows: [WindowDisplay] = []
+    var claudeExtraUsage: ClaudeExtraUsage? = nil
     var issue: String? = nil
     // Transient scheduling state is never written into the quota cache.
     var refreshState: UsageRefreshState = .idle
     private enum CodingKeys: String, CodingKey {
-        case provider, plan, account, source, fetchedAt, windows, sparkWindows, issue
+        case provider, plan, account, source, fetchedAt, windows, sparkWindows, claudeExtraUsage, issue
     }
     var isNotice: Bool { issue == Self.geminiMigrationNotice }
 
@@ -68,6 +69,35 @@ struct ProviderUsage: Sendable, Identifiable, Codable, Equatable {
         return Self.externalSharedGroupTitle
     }
 
+    static func isClaudeSharedLabel(_ label: String?) -> Bool {
+        let normalized = label?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return [nil, "", "all", "all models", "all models weekly", "all models session",
+                "current session", "session", "weekly", "primary", "secondary"].contains(normalized)
+    }
+    func isClaudeSharedWindow(_ window: WindowDisplay) -> Bool {
+        guard provider == "claude" else { return false }
+        return window.group != nil && Self.isClaudeSharedLabel(window.group)
+            || window.group == nil && ["claude-primary", "claude-secondary"].contains(window.id)
+    }
+    var claudeSharedWindows: [WindowDisplay] {
+        windows.filter { isClaudeSharedWindow($0) }
+    }
+    var claudeScopedWindows: [WindowDisplay] {
+        (windows + sparkWindows).filter { !isClaudeSharedWindow($0) }
+    }
+    func claudeScopeTitle(_ window: WindowDisplay) -> String {
+        let group = window.group?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let group, !group.isEmpty else { return "기타 한도" }
+        if group.lowercased().hasSuffix(" only") { return String(group.dropLast(5)) + " 전용" }
+        return group
+    }
+    struct ClaudeExtraUsage: Sendable, Codable, Equatable {
+        let used: Double
+        let limit: Double?
+        let currencyCode: String
+        let updatedAt: Date?
+        let resetsAt: Date?
+    }
     struct WindowDisplay: Sendable, Identifiable, Codable, Equatable {
         let id: String
         let label: String
@@ -92,6 +122,17 @@ struct ProviderUsage: Sendable, Identifiable, Codable, Equatable {
         guard !isStale(at: now) else { return false }
         if let resetsAt = window.resetsAt, resetsAt <= now { return false }
         return true
+    }
+    enum WindowPresentation: Equatable {
+        case current, previous, resetPassed, unavailable
+    }
+    func windowPresentation(_ window: WindowDisplay, at now: Date) -> WindowPresentation {
+        guard fetchedAt != nil else { return .unavailable }
+        if let resetsAt = window.resetsAt, resetsAt <= now { return .resetPassed }
+        return issue == nil && canShow(window, at: now) ? .current : .previous
+    }
+    var hasLastObservation: Bool {
+        fetchedAt != nil && (!windows.isEmpty || !sparkWindows.isEmpty || claudeExtraUsage != nil)
     }
     func hasCurrentValues(at now: Date) -> Bool {
         (windows + sparkWindows).contains { canShow($0, at: now) }
@@ -136,10 +177,33 @@ struct CodexBarEntry: Decodable, Sendable {
         let primary: Window?
         let secondary: Window?
         let tertiary: Window?
+        let providerCost: ProviderCost?
         let extraRateWindows: [ExtraWindow]?
+        private enum CodingKeys: String, CodingKey {
+            case loginMethod, identity, updatedAt, primary, secondary, tertiary, providerCost, extraRateWindows
+        }
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            loginMethod = try container.decodeIfPresent(String.self, forKey: .loginMethod)
+            identity = try container.decodeIfPresent(Identity.self, forKey: .identity)
+            updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
+            primary = try? container.decode(Window.self, forKey: .primary)
+            secondary = try? container.decode(Window.self, forKey: .secondary)
+            tertiary = try? container.decode(Window.self, forKey: .tertiary)
+            providerCost = try? container.decode(ProviderCost.self, forKey: .providerCost)
+            extraRateWindows = try? container.decode([ExtraWindow].self, forKey: .extraRateWindows)
+        }
+    }
+    struct ProviderCost: Decodable, Sendable {
+        let used: Double
+        let limit: Double?
+        let currencyCode: String
+        let updatedAt: String?
+        let resetsAt: String?
     }
     struct Window: Decodable, Sendable {
         let usedPercent: Double
+        let title: String?
         let resetsAt: String?
         let resetDescription: String?
         let windowMinutes: Int?
@@ -149,9 +213,18 @@ struct CodexBarEntry: Decodable, Sendable {
         }
     }
     struct ExtraWindow: Decodable, Sendable {
-        let id: String
-        let title: String
-        let window: Window
+        let id: String?
+        let title: String?
+        let window: Window?
+        let usageKnown: Bool?
+        private enum CodingKeys: String, CodingKey { case id, title, window, usageKnown }
+        init(from decoder: Decoder) throws {
+            let container = try? decoder.container(keyedBy: CodingKeys.self)
+            id = try? container?.decode(String.self, forKey: .id)
+            title = try? container?.decode(String.self, forKey: .title)
+            window = try? container?.decode(Window.self, forKey: .window)
+            usageKnown = try? container?.decode(Bool.self, forKey: .usageKnown)
+        }
     }
     nonisolated static func date(_ string: String?) -> Date? {
         guard let string else { return nil }
@@ -166,6 +239,15 @@ struct CodexBarEntry: Decodable, Sendable {
             plan: usage.identity?.loginMethod ?? usage.loginMethod,
             account: usage.identity?.accountEmail, source: source,
             fetchedAt: Self.date(usage.updatedAt).map { min($0, now) } ?? now)
+        if provider == "claude", let cost = usage.providerCost,
+           cost.used.isFinite, cost.used >= 0,
+           cost.currencyCode.range(of: #"^[A-Z]{3}$"#, options: .regularExpression) != nil {
+            result.claudeExtraUsage = .init(used: cost.used,
+               limit: cost.limit.flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
+               currencyCode: cost.currencyCode,
+               updatedAt: Self.date(cost.updatedAt).map { min($0, now) },
+               resetsAt: Self.date(cost.resetsAt))
+        }
         var added: [(group: String?, window: Window)] = []
         func period(_ window: Window) -> String {
             guard let minutes = window.windowMinutes, minutes > 0 else { return "한도" }
@@ -175,6 +257,9 @@ struct CodexBarEntry: Decodable, Sendable {
             return "\(minutes / 1440)일"
         }
         func groupName(_ title: String?, id: String = "") -> String? {
+            if provider == "claude" {
+                return ProviderUsage.isClaudeSharedLabel(title) ? nil : title
+            }
             guard provider == "antigravity" else {
                 if ["Session", "Weekly", "Monthly", "Primary", "Secondary"].contains(title ?? "") { return nil }
                 return title
@@ -189,7 +274,7 @@ struct CodexBarEntry: Decodable, Sendable {
             if id.contains("gemini") { return "Gemini" }
             return nil
         }
-        func append(_ window: Window?, id: String, group: String?, spark: Bool = false) {
+        func append(_ window: Window?, id: String, group: String?, spark: Bool = false, namedShared: Bool = false) {
             guard let window, window.isMeasured else { return }
             // Same reset time alone does not establish the same model/quota.
             if added.contains(where: { existing in
@@ -198,20 +283,34 @@ struct CodexBarEntry: Decodable, Sendable {
                     && existing.window.resetsAt == window.resetsAt
             }) { return }
             let display = ProviderUsage.WindowDisplay(id: "\(provider)-\(id)", label: period(window),
-                group: group, usedPercent: window.usedPercent, resetsAt: Self.date(window.resetsAt),
+                group: namedShared ? "All models" : group, usedPercent: window.usedPercent, resetsAt: Self.date(window.resetsAt),
                 resetDescription: window.resetDescription)
             if spark { result.sparkWindows.append(display) } else { result.windows.append(display) }
             added.append((group, window))
         }
-        for extra in usage.extraRateWindows ?? [] {
-            append(extra.window, id: extra.id, group: groupName(extra.title, id: extra.id),
-                   spark: extra.id.lowercased().contains("spark"))
+        // Keep other providers' existing ordering and quota identity. For Claude show shared
+        // windows first and keep model-only windows distinctly labeled even if values match.
+        func appendSlots() {
+            func group(_ window: Window?, label: String?, antigravityDefault: String? = nil) -> String? {
+                groupName(label ?? (provider == "claude" ? window?.title : nil)
+                          ?? (provider == "antigravity" ? antigravityDefault : nil))
+            }
+            append(usage.primary, id: "primary",
+                   group: group(usage.primary, label: rateWindowLabels?.primary, antigravityDefault: "Gemini"))
+            append(usage.secondary, id: "secondary",
+                   group: group(usage.secondary, label: rateWindowLabels?.secondary, antigravityDefault: "Claude / GPT"))
+            append(usage.tertiary, id: "tertiary", group: group(usage.tertiary, label: rateWindowLabels?.tertiary))
         }
-        append(usage.primary, id: "primary",
-               group: groupName(rateWindowLabels?.primary ?? (provider == "antigravity" ? "Gemini" : nil)))
-        append(usage.secondary, id: "secondary",
-               group: groupName(rateWindowLabels?.secondary ?? (provider == "antigravity" ? "Claude / GPT" : nil)))
-        append(usage.tertiary, id: "tertiary", group: groupName(rateWindowLabels?.tertiary))
+        if provider == "claude" { appendSlots() }
+        for extra in usage.extraRateWindows ?? [] {
+            guard let id = extra.id, !id.isEmpty, extra.usageKnown != false else { continue }
+            let title = extra.title ?? extra.window?.title
+            let group = groupName(title, id: id)
+            let namedShared = provider == "claude" && title?.isEmpty == false && group == nil
+            append(extra.window, id: id, group: group, spark: id.lowercased().contains("spark"),
+                   namedShared: namedShared)
+        }
+        if provider != "claude" { appendSlots() }
         return result
     }
 }

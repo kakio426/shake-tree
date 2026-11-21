@@ -1,0 +1,22 @@
+[
+  {
+    "provider": "claude",
+    "source": "claude",
+    "rateWindowLabels": {"primary": "Current session", "secondary": "All models", "tertiary": "Sonnet only"},
+    "usage": {
+      "updatedAt": "2026-11-15T00:59:00Z",
+      "primary": {"usedPercent": 32, "windowMinutes": 300, "resetsAt": "2026-11-15T05:00:00Z"},
+      "secondary": {"usedPercent": 16, "windowMinutes": 10080, "resetsAt": "2026-11-21T00:00:00Z"},
+      "tertiary": {"usedPercent": 22, "windowMinutes": 10080, "resetsAt": "2026-11-21T00:00:00Z"},
+      "providerCost": {"used": 12, "limit": 25, "currencyCode":"USD", "updatedAt":"2026-11-15T00:58:00Z"},
+      "extraRateWindows": [
+        {"id":"claude-weekly-scoped-fable", "title":"Fable only","window":{"usedPercent":98,"windowMinutes":10080,"resetsAt":"2026-11-21T00:00:00Z"}},
+        {"id":"claude-weekly-scoped-opus", "title":"Opus only","window":{"usedPercent":16,"windowMinutes":10080,"resetsAt":"2026-11-21T00:00:00Z"}},
+        {"id":"weekly-copy", "title":"All models","window":{"usedPercent":16,"windowMinutes":10080,"resetsAt":"2026-11-21T00:00:00Z"}},
+        {"id":"claude-weekly-scoped-unknown","title":"Unknown model","usageKnown":false,"window":{"usedPercent":0,"windowMinutes":10080}},
+        {"id":"placeholder", "title":"Placeholder", "window":{"usedPercent":0,"windowMinutes":10080,"isSyntheticPlaceholder":true}},
+        {"id":"bad","title":"Malformed","window":{"usedPercent":"unknown"}}
+      ]
+    }
+  }
+]

@@ -60,8 +60,6 @@ private struct ProviderUsageCell: View {
     let isRefreshing: Bool
     let onRefresh: () -> Void
     @State private var sparkExpanded = false
-    @State private var historyExpanded = false
-    private var hasCurrentValues: Bool { usage.hasCurrentValues(at: now) }
     private var groups: [String] {
         usage.windows.reduce(into: [String]()) { result, window in
             let group = usage.displayGroup(window.group) ?? "한도"
@@ -86,21 +84,16 @@ private struct ProviderUsageCell: View {
                 Text(account).font(Theme.micro).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle).help(account)
             }
-            if hasCurrentValues {
-                currentWindows
+            if usage.hasLastObservation {
+                if usage.provider == "claude" {
+                    claudeWindows
+                } else {
+                    observedWindows
+                }
             } else {
                 Text(usage.refreshState.isPending ? "새 사용량을 확인하고 있습니다." : "최신 사용량을 확인해 주세요.")
                     .font(Theme.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if !usage.refreshState.isPending, !usage.windows.isEmpty {
-                    DisclosureGroup("이전 기록 보기", isExpanded: $historyExpanded) {
-                        ForEach(usage.windows) { window in
-                            Text("\(usage.displayGroup(window.group).map { $0 + " · " } ?? "")\(window.label): 이전 \(Int((100 - window.usedPercent).rounded()))% 남음")
-                                .font(Theme.micro).foregroundStyle(.secondary)
-                        }
-                    }
-                    .font(Theme.micro)
-                }
             }
             if let pending = usage.refreshState.text(at: now) {
                 Text(pending).font(Theme.microDigit).foregroundStyle(.secondary)
@@ -115,7 +108,42 @@ private struct ProviderUsageCell: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
     @ViewBuilder
-    private var currentWindows: some View {
+    private var claudeWindows: some View {
+        if !usage.claudeSharedWindows.isEmpty {
+            Text("전체 모델 공통 한도").font(Theme.captionStrong).foregroundStyle(.secondary)
+            ForEach(usage.claudeSharedWindows) { usageWindow($0) }
+        }
+        if !usage.claudeScopedWindows.isEmpty {
+            Text("모델별·기타 한도").font(Theme.captionStrong).foregroundStyle(.secondary)
+                .padding(.top, 3)
+            ForEach(usage.claudeScopedWindows) { window in
+                Text(usage.claudeScopeTitle(window)).font(Theme.micro).foregroundStyle(.secondary)
+                usageWindow(window)
+            }
+        }
+        if let extra = usage.claudeExtraUsage {
+            let observation = extra.updatedAt ?? usage.fetchedAt
+            let prior = usage.issue != nil || observation.map { now.timeIntervalSince($0) > 3600 } != false
+                || extra.resetsAt.map { $0 <= now } == true
+            let format = FloatingPointFormatStyle<Double>.Currency(code: extra.currencyCode)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("추가 사용량 (요금)").font(Theme.captionStrong).foregroundStyle(.secondary)
+                Text((prior ? "이전 · " : "") + extra.used.formatted(format)
+                     + (extra.limit.map { " / " + $0.formatted(format) } ?? " 사용"))
+                    .font(Theme.caption).foregroundStyle(prior ? Color.secondary : .primary)
+                if let reset = extra.resetsAt, reset <= now {
+                    Text("리셋 후 재조회 필요").font(Theme.micro).foregroundStyle(.secondary)
+                }
+                if let updatedAt = extra.updatedAt, updatedAt != usage.fetchedAt {
+                    Text("요금 확인 " + updatedAt.formatted(date: .abbreviated, time: .shortened))
+                        .font(Theme.micro).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.top, 3)
+        }
+    }
+    @ViewBuilder
+    private var observedWindows: some View {
         if usage.provider == "antigravity", !usage.windows.isEmpty {
             LazyVGrid(columns: [GridItem(.flexible(), alignment: .topLeading), GridItem(.flexible(), alignment: .topLeading)],
                       alignment: .leading, spacing: 9) {
@@ -158,28 +186,39 @@ private struct ProviderUsageCell: View {
             if sparkExpanded { ForEach(usage.sparkWindows) { usageWindow($0) } }
         }
     }
+    @ViewBuilder
     private func usageWindow(_ window: ProviderUsage.WindowDisplay) -> some View {
         let remaining = min(100, max(0, 100 - window.usedPercent))
-        let measured = usage.canShow(window, at: now)
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                Text(window.label).font(Theme.caption).lineLimit(1)
-                Spacer(minLength: 2)
-                Text(measured ? Theme.remainingText(remaining) : "—")
-                    .font(Theme.captionStrong)
-                    .foregroundStyle(measured ? Theme.gaugeColor(remainingPercent: remaining) : .secondary)
-                    .lineLimit(1)
-            }
-            if measured {
+        let presentation = usage.windowPresentation(window, at: now)
+        switch presentation {
+        case .current:
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(window.label).font(Theme.caption).lineLimit(1)
+                    Spacer(minLength: 2)
+                    Text(Theme.remainingText(remaining)).font(Theme.captionStrong)
+                        .foregroundStyle(Theme.gaugeColor(remainingPercent: remaining)).lineLimit(1)
+                }
                 ThinProgressBar(value: remaining / 100,
                     color: Theme.gaugeColor(remainingPercent: remaining), height: 4)
+                if let reset = window.resetText(at: now) {
+                    Text(reset).font(Theme.microDigit).foregroundStyle(.tertiary).lineLimit(1)
+                }
             }
-            if let reset = window.resetText(at: now) {
-                Text(measured ? reset : "리셋 시각 지남")
-                    .font(Theme.microDigit).foregroundStyle(.tertiary).lineLimit(1)
+        case .previous, .resetPassed:
+            HStack(spacing: 4) {
+                Text(window.label).lineLimit(1)
+                Spacer(minLength: 2)
+                Text("이전 \(Theme.remainingText(remaining))").fixedSize()
             }
+            .font(Theme.micro).foregroundStyle(.secondary)
+            .accessibilityElement(children: .combine)
+            if presentation == .resetPassed {
+                Text("리셋 후 재조회 필요").font(Theme.microDigit).foregroundStyle(.secondary)
+            }
+        case .unavailable:
+            EmptyView()
         }
-        .opacity(usage.issue == nil ? 1 : 0.65)
     }
     private var providerName: String {
         switch usage.provider {

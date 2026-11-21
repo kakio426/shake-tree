@@ -114,17 +114,16 @@ final class ResourceEfficiencyTests: XCTestCase {
                 usedPercent: weekly.usedPercent, resetsAt: weekly.resetsAt, resetDescription: nil)
             return ProviderUsage(provider: provider, fetchedAt: now, windows: [current, expired])
         }
-        XCTAssertEqual(CompactUsageView.summaryWindow(usages[2], at: now)?.id, "weekly")
+        let rows = CompactUsageView.quotaRows(usages[2], at: now)
+        XCTAssertEqual(rows.map(\.id), ["weekly", "expired"])
+        XCTAssertEqual(rows.map(\.presentation), [.current, .resetPassed])
+        XCTAssertEqual(rows.map(\.barFraction), [0.42, 0])
         var stale = usages[2]
         stale.fetchedAt = now.addingTimeInterval(-7200)
-        XCTAssertNil(CompactUsageView.summaryWindow(stale, at: now))
-        let previous = try XCTUnwrap(CompactUsageView.summarySnapshot(stale, at: now))
-        XCTAssertFalse(previous.isCurrent)
-        XCTAssertEqual(previous.window.id, "weekly", "A cached quota should stay visible when clearly marked as previous")
+        XCTAssertEqual(CompactUsageView.quotaRows(stale, at: now).map(\.presentation), [.previous, .resetPassed])
         var failed = usages[2]
         failed.issue = "조회 실패"
-        XCTAssertFalse(try XCTUnwrap(CompactUsageView.summarySnapshot(failed, at: now)).isCurrent,
-                       "A failed refresh must not make its last successful quota look current")
+        XCTAssertTrue(CompactUsageView.quotaRows(failed, at: now).allSatisfy { !$0.isCurrent })
         let model = AppModel(keepAwake: KeepAwake(defaults: nil), defaults: nil)
         model.updateUsage(usages, statusText: "확인 완료")
         var system = SystemSnapshot.empty

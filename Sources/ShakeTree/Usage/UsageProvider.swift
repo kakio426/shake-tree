@@ -38,7 +38,7 @@ final class UsageProvider: ObservableObject {
         if let cacheURL, let data = try? Data(contentsOf: cacheURL),
             let cache = try? JSONDecoder().decode(UsageCache.self, from: data), cache.version == 2 {
             for usage in cache.usages where Self.providerOrder.contains(usage.provider)
-                && usage.fetchedAt != nil && (!usage.windows.isEmpty || !usage.sparkWindows.isEmpty) {
+                && usage.hasLastObservation {
                 lastGood[usage.provider] = usage
             }
             if cache.notices?["gemini"] == ProviderUsage.geminiMigrationNotice {
@@ -276,7 +276,7 @@ final class UsageProvider: ObservableObject {
                     issue = "사용량 응답 형식을 읽을 수 없음"
                     continue
                 }
-                if let usage = entry.display(now: now), !usage.windows.isEmpty || !usage.sparkWindows.isEmpty {
+                if let usage = entry.display(now: now), usage.hasLastObservation {
                     return UsageFetchResult(provider: provider, usage: usage)
                 }
                 issue = entry.error.map { safeIssue($0.message) } ?? "측정 가능한 한도가 없음"
