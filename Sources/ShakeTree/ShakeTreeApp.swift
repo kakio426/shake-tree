@@ -2,12 +2,12 @@ import AppKit
 import SwiftUI
 
 /// 앱 조립과 생명주기만 담당한다. 화면 상태와 동작은 AppModel이, 메뉴바 아이콘은
-/// TreeAnimator가 맡는다. 종전에는 NSMenu 구축·갱신·알럿까지 여기서 다 했는데,
+/// SlimeAnimator가 맡는다. 종전에는 NSMenu 구축·갱신·알럿까지 여기서 다 했는데,
 /// 패널 전환 후엔 "감시기 → 모델 → 뷰" 흐름만 연결한다.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private var animator: TreeAnimator!
+    private var animator: SlimeAnimator!
     private var workspaceObservers: [NSObjectProtocol] = []
     private var screenSleeping = false
     private var sessionInactive = false
@@ -38,7 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         logBuildIdentity()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         guard let button = statusItem.button else { return }
-        animator = TreeAnimator(button: button)
+        animator = SlimeAnimator(button: button)
         mainPanel.anchorButton = button
         historyPanel.anchorButton = button
 

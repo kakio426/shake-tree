@@ -2,13 +2,13 @@ import AppKit
 
 // 프레임 미리보기 덤프 모드: SHAKETREE_DUMP=<dir>로 실행하면 PNG만 저장하고 종료
 if let dumpDir = ProcessInfo.processInfo.environment["SHAKETREE_DUMP"] {
-    TreeIcon.dump(to: dumpDir)
+    SlimeIcon.dump(to: dumpDir)
     exit(0)
 }
 
 // 경고색 미리보기: SHAKETREE_DUMP_WARNING=<dir>
 if let dir = ProcessInfo.processInfo.environment["SHAKETREE_DUMP_WARNING"] {
-    TreeIcon.dumpWarningColors(to: dir)
+    SlimeIcon.dumpWarningColors(to: dir)
     exit(0)
 }
 

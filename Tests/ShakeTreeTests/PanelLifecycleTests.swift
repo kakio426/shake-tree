@@ -69,41 +69,41 @@ final class PanelLifecycleTests: XCTestCase {
         XCTAssertNil(convergence.suppressedRange)
     }
 
-    func testTreeAnimatorUsesCompositorLayersAndSuspendsCleanly() throws {
+    func testSlimeAnimatorUsesCompositorLayersAndSuspendsCleanly() throws {
         _ = NSApplication.shared
         let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         defer { NSStatusBar.system.removeStatusItem(statusItem) }
 
         let button = try XCTUnwrap(statusItem.button)
-        let animator = TreeAnimator(button: button)
+        let animator = SlimeAnimator(button: button)
         animator.update(cpuUsage: 1)
-        XCTAssertEqual(animator.animatedLayerCountForDiagnostics, 2)
+        XCTAssertEqual(animator.animatedLayerCountForDiagnostics, 1)
 
-        var positions: [CGFloat] = []
-        for _ in 0..<6 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
-            positions.append(animator.canopyTranslationForDiagnostics)
+        func observedSpread() -> CGFloat {
+            var scales: [CGFloat] = []
+            for _ in 0..<6 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+                scales.append(animator.verticalScaleForDiagnostics)
+            }
+            return (scales.max() ?? 1) - (scales.min() ?? 1)
         }
-        XCTAssertGreaterThan(
-            (positions.max() ?? 0) - (positions.min() ?? 0), 0.1,
-            "레이어 애니메이션의 presentation 값이 실제로 진행되어야 합니다")
+        XCTAssertGreaterThan(observedSpread(), 0.01, "레이어 애니메이션의 presentation 값이 실제로 진행되어야 합니다")
 
         // CPU 구간 변경으로 애니메이션을 교체한 뒤에도 첫 자세에 고정되지 않아야 한다.
         animator.update(cpuUsage: 0.1)
-        positions.removeAll()
-        for _ in 0..<6 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
-            positions.append(animator.canopyTranslationForDiagnostics)
-        }
-        XCTAssertGreaterThan(
-            (positions.max() ?? 0) - (positions.min() ?? 0), 0.1,
-            "CPU 구간 변경 뒤에도 presentation 값이 계속 진행되어야 합니다")
+        XCTAssertGreaterThan(observedSpread(), 0.003, "CPU 구간 변경 뒤에도 presentation 값이 계속 진행되어야 합니다")
+
+        // 잠들지 않기는 얼굴로: 감은 눈 → 뜬 눈. 출렁임은 그대로 유지된다.
+        XCTAssertEqual(animator.faceForDiagnostics, .sleeping)
+        animator.setAwake(true)
+        XCTAssertEqual(animator.faceForDiagnostics, .awake)
+        XCTAssertEqual(animator.animatedLayerCountForDiagnostics, 1)
 
         animator.setSuspended(true)
         XCTAssertEqual(animator.animatedLayerCountForDiagnostics, 0)
 
         animator.setSuspended(false)
-        XCTAssertEqual(animator.animatedLayerCountForDiagnostics, 2)
+        XCTAssertEqual(animator.animatedLayerCountForDiagnostics, 1)
 
         animator.stop()
         XCTAssertEqual(animator.animatedLayerCountForDiagnostics, 0)
