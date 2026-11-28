@@ -34,7 +34,8 @@ struct ProviderUsage: Sendable, Identifiable, Codable, Equatable {
         switch provider {
         case "codex": "Codex"
         case "claude": "Claude Code"
-        case "antigravity": "Antigravity"
+        // Antigravity is where the Gemini quota is read; to the user it is Gemini usage.
+        case "antigravity": "Gemini"
         case "gemini": "Gemini CLI"
         case "grok": "Grok"
         default: provider
@@ -42,7 +43,6 @@ struct ProviderUsage: Sendable, Identifiable, Codable, Equatable {
     }
     static let geminiMigrationNotice = "개인 계정 한도는 Antigravity에서 확인"
     static let externalSharedGroupTitle = "외부 모델 공유 한도"
-    static let externalSharedGroupExplanation = "안티그래비티 안에서 Claude·GPT-OSS 등이 함께 쓰는 한도입니다. 사용한 모델 목록을 뜻하지 않으며, Claude Code·ChatGPT의 별도 구독 한도와는 관계없습니다."
     var id: String { provider }
     let provider: String
     var plan: String? = nil
@@ -55,8 +55,9 @@ struct ProviderUsage: Sendable, Identifiable, Codable, Equatable {
     var issue: String? = nil
     // Transient scheduling state is never written into the quota cache.
     var refreshState: UsageRefreshState = .idle
+    var codexCredits: CodexCredits? = nil
     private enum CodingKeys: String, CodingKey {
-        case provider, plan, account, source, fetchedAt, windows, sparkWindows, claudeExtraUsage, issue
+        case provider, plan, account, source, fetchedAt, windows, sparkWindows, claudeExtraUsage, codexCredits, issue
     }
     var isNotice: Bool { issue == Self.geminiMigrationNotice }
 
@@ -90,6 +91,13 @@ struct ProviderUsage: Sendable, Identifiable, Codable, Equatable {
         guard let group, !group.isEmpty else { return "기타 한도" }
         if group.lowercased().hasSuffix(" only") { return String(group.dropLast(5)) + " 전용" }
         return group
+    }
+    /// What Codex grants besides the rate limits: a credit balance for extra usage, and
+    /// one-off resets of the session and weekly limits ("무료 요청 한도 재설정").
+    struct CodexCredits: Sendable, Codable, Equatable {
+        let remaining: Double?  // nil when the helper could not read the balance
+        let resetsAvailable: Int
+        let resetExpiresAt: Date?
     }
     struct ClaudeExtraUsage: Sendable, Codable, Equatable {
         let used: Double
@@ -131,6 +139,27 @@ struct ProviderUsage: Sendable, Identifiable, Codable, Equatable {
         if let resetsAt = window.resetsAt, resetsAt <= now { return .resetPassed }
         return issue == nil && canShow(window, at: now) ? .current : .previous
     }
+    static func isExternalModelGroup(_ raw: String?) -> Bool {
+        ["Claude / GPT", "Claude/GPT", "Claude and GPT", "Claude and GPT models", externalSharedGroupTitle]
+            .contains(raw ?? "")
+    }
+
+    /// A reading cached by an earlier build, brought under the current display rules: the
+    /// Antigravity external-model pool is dropped and an epoch reset date becomes unknown.
+    func normalizedForDisplay() -> ProviderUsage {
+        func fix(_ window: WindowDisplay) -> WindowDisplay? {
+            if provider == "antigravity", Self.isExternalModelGroup(window.group) { return nil }
+            guard let reset = window.resetsAt, reset < CodexBarEntry.earliestPlausibleDate else { return window }
+            return WindowDisplay(id: window.id, label: window.label, group: window.group,
+                                 usedPercent: window.usedPercent, resetsAt: nil,
+                                 resetDescription: window.resetDescription)
+        }
+        var copy = self
+        copy.windows = windows.compactMap(fix)
+        copy.sparkWindows = sparkWindows.compactMap(fix)
+        return copy
+    }
+
     var hasLastObservation: Bool {
         fetchedAt != nil && (!windows.isEmpty || !sparkWindows.isEmpty || claudeExtraUsage != nil)
     }
@@ -160,7 +189,31 @@ struct CodexBarEntry: Decodable, Sendable {
     let usage: Usage?
     let error: CLIError?
     let rateWindowLabels: Labels?
+    let credits: Credits?
+    let resetCredits: ResetCredits?
     struct CLIError: Decodable, Sendable { let message: String }
+    struct Credits: Decodable, Sendable {
+        let remaining: Double?
+        let balanceReadSucceeded: Bool?
+    }
+    struct ResetCredits: Decodable, Sendable {
+        let available: Int?
+        let nextExpiresAt: String?
+    }
+    private enum CodingKeys: String, CodingKey {
+        case provider, source, usage, error, rateWindowLabels, credits, resetCredits
+    }
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try container.decode(String.self, forKey: .provider)
+        source = try container.decodeIfPresent(String.self, forKey: .source)
+        usage = try container.decodeIfPresent(Usage.self, forKey: .usage)
+        error = try container.decodeIfPresent(CLIError.self, forKey: .error)
+        rateWindowLabels = try container.decodeIfPresent(Labels.self, forKey: .rateWindowLabels)
+        // Extras: an unexpected shape loses only the credit line, not the quota reading.
+        credits = try? container.decodeIfPresent(Credits.self, forKey: .credits)
+        resetCredits = try? container.decodeIfPresent(ResetCredits.self, forKey: .resetCredits)
+    }
     struct Labels: Decodable, Sendable {
         let primary: String?
         let secondary: String?
@@ -226,12 +279,19 @@ struct CodexBarEntry: Decodable, Sendable {
             usageKnown = try? container?.decode(Bool.self, forKey: .usageKnown)
         }
     }
+    /// Helpers send the Unix epoch for a window that has no reset yet (Antigravity's unused
+    /// external-model pool reads 1970-01-01). Taken at face value it is a reset long passed,
+    /// and the row turned grey with "reset, check again" forever. Nothing here predates 2020.
+    nonisolated static let earliestPlausibleDate = Date(timeIntervalSince1970: 1_577_836_800)
     nonisolated static func date(_ string: String?) -> Date? {
         guard let string else { return nil }
         let formatter = ISO8601DateFormatter()
-        if let date = formatter.date(from: string) { return date }
-        formatter.formatOptions.insert(.withFractionalSeconds)
-        return formatter.date(from: string)
+        var parsed = formatter.date(from: string)
+        if parsed == nil {
+            formatter.formatOptions.insert(.withFractionalSeconds)
+            parsed = formatter.date(from: string)
+        }
+        return parsed.flatMap { $0 >= earliestPlausibleDate ? $0 : nil }
     }
     nonisolated func display(now: Date) -> ProviderUsage? {
         guard let usage else { return nil }
@@ -239,6 +299,15 @@ struct CodexBarEntry: Decodable, Sendable {
             plan: usage.identity?.loginMethod ?? usage.loginMethod,
             account: usage.identity?.accountEmail, source: source,
             fetchedAt: Self.date(usage.updatedAt).map { min($0, now) } ?? now)
+        if provider == "codex" {
+            let remaining = credits.flatMap { $0.balanceReadSucceeded == false ? nil : $0.remaining }
+                .flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+            let resets = max(0, resetCredits?.available ?? 0)
+            if remaining != nil || resets > 0 {
+                result.codexCredits = .init(remaining: remaining, resetsAvailable: resets,
+                                            resetExpiresAt: Self.date(resetCredits?.nextExpiresAt))
+            }
+        }
         if provider == "claude", let cost = usage.providerCost,
            cost.used.isFinite, cost.used >= 0,
            cost.currencyCode.range(of: #"^[A-Z]{3}$"#, options: .regularExpression) != nil {
@@ -276,6 +345,9 @@ struct CodexBarEntry: Decodable, Sendable {
         }
         func append(_ window: Window?, id: String, group: String?, spark: Bool = false, namedShared: Bool = false) {
             guard let window, window.isMeasured else { return }
+            // Antigravity's pool for Claude/GPT run inside Antigravity is not Gemini usage and
+            // is not the Claude Code or ChatGPT subscription either; the user asked for it gone.
+            if provider == "antigravity", ProviderUsage.isExternalModelGroup(group) { return }
             // Same reset time alone does not establish the same model/quota.
             if added.contains(where: { existing in
                 existing.group == group && existing.window.windowMinutes == window.windowMinutes

@@ -242,6 +242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             usageEnabled = settings.usageEnabled
             settings.usageEnabled ? usageProvider.start() : usageProvider.stop()
         }
+        usageProvider.configureBackgroundRefresh(interval: policy.usageRefreshInterval)
         if becameVisible {
             usageProvider.refreshIfStale(maxAge: 300, providers: isMainPanelVisible ? nil : activeDetail?.provider.map { [$0] })
         }

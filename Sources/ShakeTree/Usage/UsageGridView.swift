@@ -95,6 +95,7 @@ private struct ProviderUsageCell: View {
                     .font(Theme.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let credits = usage.codexCredits { creditSection(credits) }
             if let pending = usage.refreshState.text(at: now) {
                 Text(pending).font(Theme.microDigit).foregroundStyle(.secondary)
             } else if let issue = usage.issue {
@@ -144,35 +145,22 @@ private struct ProviderUsageCell: View {
     }
     @ViewBuilder
     private var observedWindows: some View {
-        if usage.provider == "antigravity", !usage.windows.isEmpty {
+        if usage.provider == "antigravity", groups.count > 1 {
+            // Gemini plus a model-specific Gemini pool (e.g. "Gemini 4 Argon") side by side.
             LazyVGrid(columns: [GridItem(.flexible(), alignment: .topLeading), GridItem(.flexible(), alignment: .topLeading)],
                       alignment: .leading, spacing: 9) {
                 ForEach(groups, id: \.self) { group in
                     VStack(alignment: .leading, spacing: 5) {
-                        if group == ProviderUsage.externalSharedGroupTitle {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(group).font(Theme.captionStrong).foregroundStyle(.secondary)
-                                Text("안티그래비티의 Claude 등")
-                                    .font(Theme.micro).foregroundStyle(.secondary)
-                            }
-                            .help(ProviderUsage.externalSharedGroupExplanation)
-                            .accessibilityElement(children: .combine)
-                        } else if group == "Gemini" {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(group).font(Theme.captionStrong).foregroundStyle(.secondary)
-                                Text("안티그래비티 전용").font(Theme.micro).foregroundStyle(.secondary)
-                            }
-                            .accessibilityElement(children: .combine)
-                        } else {
-                            Text(group).font(Theme.captionStrong).foregroundStyle(.secondary)
-                        }
+                        Text(group).font(Theme.captionStrong).foregroundStyle(.secondary)
                         ForEach(usage.windows.filter { (usage.displayGroup($0.group) ?? "한도") == group }) { usageWindow($0) }
                     }
                 }
             }
         } else {
             ForEach(usage.windows) { window in
-                if let group = usage.displayGroup(window.group) { Text(group).font(Theme.micro).foregroundStyle(.secondary) }
+                if let group = usage.displayGroup(window.group), !(usage.provider == "antigravity" && group == "Gemini") {
+                    Text(group).font(Theme.micro).foregroundStyle(.secondary)
+                }
                 usageWindow(window)
             }
         }
@@ -185,6 +173,30 @@ private struct ProviderUsageCell: View {
             }.buttonStyle(.plain)
             if sparkExpanded { ForEach(usage.sparkWindows) { usageWindow($0) } }
         }
+    }
+    private func creditSection(_ credits: ProviderUsage.CodexCredits) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("크레딧").font(Theme.captionStrong).foregroundStyle(.secondary)
+            if let remaining = credits.remaining {
+                HStack(spacing: 4) {
+                    Text("잔액").font(Theme.caption)
+                    Spacer(minLength: 2)
+                    Text("\(Theme.creditText(remaining)) 크레딧").font(Theme.captionStrong)
+                }
+            }
+            if credits.resetsAvailable > 0 {
+                HStack(spacing: 4) {
+                    Text("한도 재설정권").font(Theme.caption)
+                    Spacer(minLength: 2)
+                    Text("\(credits.resetsAvailable)회").font(Theme.captionStrong).foregroundStyle(Color.accentColor)
+                }
+                Text(credits.resetExpiresAt.map { "주간·5시간 한도를 한 번 초기화 · \(CompactUsageView.shortDate($0))까지" }
+                     ?? "주간·5시간 한도를 한 번 초기화")
+                    .font(Theme.micro).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.top, 4)
+        .accessibilityElement(children: .combine)
     }
     @ViewBuilder
     private func usageWindow(_ window: ProviderUsage.WindowDisplay) -> some View {
@@ -224,7 +236,7 @@ private struct ProviderUsageCell: View {
         switch usage.provider {
         case "codex": "Codex"
         case "claude": "Claude Code"
-        case "antigravity": "Antigravity"
+        case "antigravity": "Gemini"
         case "grok": "Grok"
         case "gemini": "Gemini CLI"
         default: usage.provider.capitalized

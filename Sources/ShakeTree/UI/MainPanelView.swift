@@ -156,10 +156,10 @@ struct CompactUsageView: View {
                 scope = usage.isClaudeSharedWindow(window) ? "공통" : usage.claudeScopeTitle(window)
             } else if sparkIDs.contains(window.id) {
                 scope = "Spark"
+            } else if usage.provider == "antigravity", window.group == "Gemini" {
+                scope = nil  // the card is already titled Gemini
             } else {
-                scope = usage.displayGroup(window.group).map {
-                    $0 == ProviderUsage.externalSharedGroupTitle ? "외부 모델" : $0
-                }
+                scope = usage.displayGroup(window.group)
             }
             return QuotaRow(id: window.id,
                             label: [scope, window.label].compactMap { $0 }.joined(separator: " · "),
@@ -215,6 +215,9 @@ struct CompactUsageView: View {
                         Image(systemName: "exclamationmark.circle").font(Theme.caption).foregroundStyle(.orange)
                     }
                     Spacer(minLength: 0)
+                    // On the title line rather than a line of its own: the four cards have to
+                    // fit a short overview without scrolling.
+                    if let credits = usage.codexCredits { creditBadge(credits) }
                     Image(systemName: "chevron.right").font(.system(size: 7)).foregroundStyle(.tertiary)
                 }
                 .frame(height: 15)
@@ -237,6 +240,38 @@ struct CompactUsageView: View {
         }
         .buttonStyle(.plain)
         .help((usage.lastObservationText(at: now) ?? "아직 조회 전") + " · 이전 값은 회색으로 표시 · 눌러서 전체 한도 확인")
+    }
+    private func creditBadge(_ credits: ProviderUsage.CodexCredits) -> some View {
+        HStack(spacing: 4) {
+            if let remaining = credits.remaining {
+                Text("\(Theme.compactCreditText(remaining)) 크레딧")
+            }
+            if credits.resetsAvailable > 0 {
+                HStack(spacing: 1) {
+                    Image(systemName: "arrow.counterclockwise").font(.system(size: 8, weight: .semibold))
+                    Text("\(credits.resetsAvailable)")
+                }
+                .foregroundStyle(Color.accentColor)
+            }
+        }
+        .font(Theme.microDigit).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+        .help(Self.creditHelp(credits))
+        .accessibilityElement(children: .ignore).accessibilityLabel(Self.creditHelp(credits))
+    }
+    static func creditHelp(_ credits: ProviderUsage.CodexCredits) -> String {
+        var parts: [String] = []
+        if let remaining = credits.remaining { parts.append("크레딧 잔액 \(Theme.creditText(remaining))") }
+        if credits.resetsAvailable > 0 {
+            let expiry = credits.resetExpiresAt.map { " · \(Self.shortDate($0))까지" } ?? ""
+            parts.append("한도 재설정권 \(credits.resetsAvailable)회\(expiry)")
+        }
+        return parts.joined(separator: " · ")
+    }
+    static func shortDate(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ko_KR")
+        formatter.dateFormat = "M/d"
+        return formatter.string(from: date)
     }
     private func quotaRow(_ row: QuotaRow) -> some View {
         let color = row.isCurrent ? Theme.gaugeColor(remainingPercent: row.remaining) : Color.secondary

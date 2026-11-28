@@ -10,11 +10,19 @@ final class UsageProvider: ObservableObject {
     nonisolated static let providerOrder = ["codex", "claude", "antigravity", "gemini", "grok"]
     private var lastGood: [String: ProviderUsage] = [:]
     private var issues: [String: String] = [:]
-    private var lastAttempt: Date?
+    /// Readings cached by a build that recorded less (e.g. no Codex credits) are read again
+    /// once, even if young; otherwise the new fields stay missing until they go stale.
+    nonisolated static let readingSchema = 3
+    private var needsReread: Set<String> = []
+    /// Providers that came due while a round was already running; read right after it.
+    private var followUp: Set<String> = []
     private var providerAttempts: [String: Date] = [:]
     private var isPanelVisible = false
     private let fetcher: @Sendable (String, String) async -> UsageFetchResult
     private var timer: Timer?
+    private var backgroundInterval: TimeInterval?
+    /// How often the timer asks whether anything is due. Asking is free when nothing is.
+    private let checkCadence: TimeInterval
     private var refreshTask: Task<Void, Never>?
     private var deadlineTask: Task<Void, Never>?
     private var pending: [String: UsageRefreshState] = [:]
@@ -29,20 +37,23 @@ final class UsageProvider: ObservableObject {
     private let cliOverride: String?
 
     init(cacheURL: URL? = UsageProvider.defaultCacheURL, cliPath: String? = nil,
-         roundTimeout: TimeInterval = 45,
+         roundTimeout: TimeInterval = 45, checkCadence: TimeInterval = 300,
          fetcher: @escaping @Sendable (String, String) async -> UsageFetchResult = UsageProvider.fetch) {
         self.cacheURL = cacheURL
         self.cliOverride = cliPath
         self.fetcher = fetcher
         self.roundTimeout = roundTimeout
+        self.checkCadence = checkCadence
         if let cacheURL, let data = try? Data(contentsOf: cacheURL),
             let cache = try? JSONDecoder().decode(UsageCache.self, from: data), cache.version == 2 {
-            for var usage in cache.usages where Self.providerOrder.contains(usage.provider)
-                && usage.hasLastObservation {
-                // Readings cached before the fix would show the made-up session until refreshed.
+            for cached in cache.usages where Self.providerOrder.contains(cached.provider) {
+                // Readings cached by earlier builds would show rows the current rules leave out
+                // (a made-up Claude session, Antigravity's external pool, epoch reset dates).
+                var usage = cached.normalizedForDisplay()
                 usage.windows.removeAll(where: Self.isUnmeasuredClaudeSession)
-                lastGood[usage.provider] = usage
+                if usage.hasLastObservation { lastGood[usage.provider] = usage }
             }
+            if (cache.schema ?? 2) < Self.readingSchema { needsReread = Set(lastGood.keys) }
             if cache.notices?["gemini"] == ProviderUsage.geminiMigrationNotice {
                 issues["gemini"] = ProviderUsage.geminiMigrationNotice
             }
@@ -63,23 +74,46 @@ final class UsageProvider: ObservableObject {
         ]
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
-    func start(interval: TimeInterval = 900) {
+    func start() {
         guard timer == nil else { return }
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.hasBeenRequested, self.isPanelVisible else { return }
-                self.refreshIfStale(maxAge: 300)
-            }
+        let timer = Timer(timeInterval: checkCadence, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.timerFired() }
         }
-        timer.tolerance = min(60, interval * 0.1)
+        timer.tolerance = min(60, checkCadence * 0.2)
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+        catchUpInBackground()
+    }
+    /// Keeps quotas current while the panel is closed; nil while the screen is off or locked.
+    /// Only the age that counts as due changes. The timer is left running: restarting a
+    /// countdown on each change let a period flipping with power or thermal state push the
+    /// next refresh out indefinitely, and one late (App Nap) firing is caught up at the next.
+    func configureBackgroundRefresh(interval: TimeInterval?) {
+        guard interval != backgroundInterval else { return }
+        backgroundInterval = interval
+        guard timer != nil else { return }  // not started: usage monitoring is off
+        catchUpInBackground()
+    }
+    /// After launch or wake the last reading can be hours old; do not wait a whole period.
+    private func catchUpInBackground() {
+        guard let backgroundInterval, !isPanelVisible else { return }
+        refreshIfStale(maxAge: backgroundInterval)
+    }
+    private func timerFired() {
+        if isPanelVisible {
+            // Opening the panel already reads anything older than 5 minutes; while it stays
+            // open, keep the earlier 15-minute rhythm.
+            if hasBeenRequested { refreshIfStale(maxAge: 900) }
+        } else if let backgroundInterval {
+            refreshIfStale(maxAge: backgroundInterval * 0.9)
+        }
     }
     func stop() {
         saveCache()
         generation &+= 1
         timer?.invalidate()
         timer = nil
+        followUp.removeAll()
         refreshTask?.cancel()
         refreshTask = nil
         deadlineTask?.cancel()
@@ -93,6 +127,7 @@ final class UsageProvider: ObservableObject {
     func cancelRefresh(reason: String = "조회를 취소했습니다") {
         guard isRefreshing else { return }
         generation &+= 1
+        followUp.removeAll()  // a cancelled round must not start another by itself
         if reason == "조회를 취소했습니다" {
             roundNotice = "조회 취소됨 · 마지막 확인 값 표시"
         } else {
@@ -115,7 +150,7 @@ final class UsageProvider: ObservableObject {
         hasBeenRequested = true
         let now = Date()
         let due = (providers ?? Self.providerOrder).filter { provider in
-            if issues[provider] == nil, let date = lastGood[provider]?.fetchedAt,
+            if issues[provider] == nil, !needsReread.contains(provider), let date = lastGood[provider]?.fetchedAt,
                now.timeIntervalSince(date) < maxAge { return false }
             if let attempted = providerAttempts[provider] {
                 let retryDelay: TimeInterval = issues[provider]?.contains("개인 계정 한도") == true ? 1800 : 300
@@ -124,7 +159,12 @@ final class UsageProvider: ObservableObject {
             return true
         }
         guard !due.isEmpty else { return }
-        if let lastAttempt, now.timeIntervalSince(lastAttempt) < 60 { return }
+        // Each provider has its own retry delay above. A blanket minute after any round used to
+        // swallow the panel's own refresh right after a background round for other providers.
+        if isRefreshing {
+            followUp.formUnion(due.filter { pending[$0] == nil })
+            return
+        }
         refresh(providers: due)
     }
     func setPanelVisible(_ visible: Bool, cancelInFlight: Bool = true) {
@@ -150,9 +190,10 @@ final class UsageProvider: ObservableObject {
         }
         isRefreshing = true
         roundNotice = nil
-        lastAttempt = Date()
-        for provider in targets { providerAttempts[provider] = lastAttempt }
-        roundStartedAt = lastAttempt
+        let startedAt = Date()
+        for provider in targets { providerAttempts[provider] = startedAt }
+        followUp.subtract(targets)
+        roundStartedAt = startedAt
         completedCount = 0
         targetCount = targets.count
         pending = Dictionary(uniqueKeysWithValues: targets.map { ($0, .queued) })
@@ -203,9 +244,15 @@ final class UsageProvider: ObservableObject {
             self.progress = nil
             self.saveCache()
             self.publish()
+            if !self.followUp.isEmpty {
+                let next = Self.providerOrder.filter(self.followUp.contains)
+                self.followUp.removeAll()
+                self.refresh(providers: next)
+            }
         }
     }
     func apply(_ result: UsageFetchResult) {
+        needsReread.remove(result.provider)
         if let usage = result.usage {
             lastGood[result.provider] = usage
             issues.removeValue(forKey: result.provider)
@@ -238,13 +285,17 @@ final class UsageProvider: ObservableObject {
         var version = 2
         var usages: [ProviderUsage]
         var notices: [String: String]? = nil
+        var schema: Int? = nil
     }
     private func saveCache() {
         guard let cacheURL else { return }
         var values = Self.providerOrder.compactMap { lastGood[$0] }
         for index in values.indices { values[index].issue = nil }
         let notices = issues.filter { $0.key == "gemini" && $0.value == ProviderUsage.geminiMigrationNotice }
-        guard let data = try? JSONEncoder().encode(UsageCache(usages: values, notices: notices)) else { return }
+        // Stamped only once every older reading has been replaced, so a quit before that
+        // still rereads them next launch.
+        let schema = needsReread.isEmpty ? Self.readingSchema : nil
+        guard let data = try? JSONEncoder().encode(UsageCache(usages: values, notices: notices, schema: schema)) else { return }
         try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: cacheURL, options: .atomic)
     }

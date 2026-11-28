@@ -77,6 +77,22 @@ enum Theme {
         "\(Int(percent.rounded()))% 남음"
     }
 
+    /// 크레딧 잔액: 39,428.05 → "39,428". 남은 양이라 내림한다.
+    static func creditText(_ credits: Double) -> String {
+        max(0, credits.rounded(.down)).formatted(.number.precision(.fractionLength(0))
+            .grouping(.automatic).locale(Locale(identifier: "ko_KR")))
+    }
+
+    /// 좁은 카드 제목 줄용: 39,428 → "3.9만", 394,280 → "39만". 정확한 값은 상세와 설명에 둔다.
+    static func compactCreditText(_ credits: Double) -> String {
+        let value = max(0, credits.rounded(.down))
+        guard value >= 10_000 else { return creditText(value) }
+        let man = value / 10_000
+        guard man < 10 else { return creditText((man).rounded(.down)) + "만" }
+        let tenth = (man * 10).rounded(.down) / 10
+        return (tenth == tenth.rounded(.down) ? String(Int(tenth)) : String(format: "%.1f", tenth)) + "만"
+    }
+
     private static let clockFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ko_KR")

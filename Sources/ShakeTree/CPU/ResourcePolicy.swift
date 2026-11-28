@@ -41,6 +41,10 @@ struct ResourcePolicy: Equatable, Sendable {
     let memoryInterval: TimeInterval
     let animationEnabled: Bool
     let frameRate: Float
+    /// How often AI quotas are re-read while the panel is closed. Refreshing only while it
+    /// was open meant every opening after an hour started on grey "previous" values.
+    /// Values stay "current" for an hour, so even the slowest period opens in colour.
+    let usageRefreshInterval: TimeInterval?
 
     init(settings: ResourceSettings, power: PowerSnapshot, visible: Bool, suspended: Bool) {
         let constrained = power.lowPower || power.thermalLimited
@@ -50,5 +54,7 @@ struct ResourcePolicy: Equatable, Sendable {
         memoryInterval = visible ? (sampleInterval ?? 2) : economy ? 10 : 5
         animationEnabled = settings.animationEnabled && settings.systemEnabled && !suspended && !constrained
         frameRate = economy ? 5 : 12
+        usageRefreshInterval = !settings.usageEnabled || suspended ? nil
+            : constrained ? 1800 : economy ? 1200 : 600
     }
 }

@@ -13,14 +13,17 @@ final class UsageProviderTests: XCTestCase {
     private func sampleWindow(_ used: Double = 25, placeholder: Bool = false) -> [String: Any] {
         ["usedPercent": used, "windowMinutes": 300, "resetsAt": "2026-10-30T02:50:11.123Z", "isSyntheticPlaceholder": placeholder]
     }
-    func testLiveAntigravityFixtureRetainsEveryQuotaAndIdentity() throws {
+    /// Antigravity is read for its Gemini quota. Its pool for Claude/GPT run inside Antigravity
+    /// is neither Gemini usage nor the Claude Code / ChatGPT subscriptions, and the user asked
+    /// for it to be left out (it also read 1970-01-01 as its reset, so it always showed grey).
+    func testLiveAntigravityFixtureKeepsGeminiQuotasOnly() throws {
         let result = UsageProvider.decode(try fixture(), provider: "antigravity", now: now)
         let usage = try XCTUnwrap(result.usage)
         XCTAssertEqual(usage.provider, "antigravity")
-        XCTAssertEqual(usage.windows.count, 5, "Primary/secondary duplicates must disappear, model groups must remain")
-        XCTAssertEqual(Set(usage.windows.compactMap(\.group)), ["Gemini", "Claude / GPT", "Gemini 4 Argon"])
-        XCTAssertEqual(usage.windows.filter { $0.group == "Claude / GPT" }.count, 2)
-        XCTAssertEqual(usage.displayGroup("Claude / GPT"), "외부 모델 공유 한도", "Existing cached quota groups must acquire the clearer label without changing their observations")
+        XCTAssertEqual(usage.displayName, "Gemini")
+        XCTAssertEqual(usage.windows.count, 3, "Primary/secondary duplicates must disappear, Gemini model groups must remain")
+        XCTAssertEqual(Set(usage.windows.compactMap(\.group)), ["Gemini", "Gemini 4 Argon"])
+        XCTAssertFalse(usage.windows.contains { ProviderUsage.isExternalModelGroup($0.group) })
         XCTAssertEqual(usage.windows.first?.usedPercent ?? -1, 2.198880910873413, accuracy: 0.000001)
         XCTAssertEqual(usage.windows.last?.usedPercent ?? -1, 99.64191999752074, accuracy: 0.000001)
         XCTAssertEqual(usage.fetchedAt, now)
@@ -31,7 +34,7 @@ final class UsageProviderTests: XCTestCase {
         rows.append(["provider": "gemini", "usage": ["primary": sampleWindow(42)]])
         let payload = try data(rows)
         XCTAssertEqual(UsageProvider.decode(payload, provider: "gemini", now: now).usage?.windows.first?.usedPercent, 42)
-        XCTAssertEqual(UsageProvider.decode(payload, provider: "antigravity", now: now).usage?.windows.count, 5)
+        XCTAssertEqual(UsageProvider.decode(payload, provider: "antigravity", now: now).usage?.windows.count, 3)
     }
     func testEmptyNativeGeminiCannotBlockAntigravity() throws {
         let empty = try data([["provider": "gemini", "usage": [:]]])
@@ -61,7 +64,7 @@ final class UsageProviderTests: XCTestCase {
     func testLogsAndUnrelatedArraysDoNotHideRealResponse() throws {
         var payload = Data("diagnostic []\n[not json]\n".utf8)
         payload.append(try fixture())
-        XCTAssertEqual(UsageProvider.decode(payload, provider: "antigravity", now: now).usage?.windows.count, 5)
+        XCTAssertEqual(UsageProvider.decode(payload, provider: "antigravity", now: now).usage?.windows.count, 3)
     }
     func testPartialSuccessDoesNotRefreshFailedProvidersTimestamp() throws {
         let provider = UsageProvider(cacheURL: nil)

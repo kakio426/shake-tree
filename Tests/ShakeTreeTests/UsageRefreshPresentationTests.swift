@@ -82,19 +82,17 @@ final class UsageRefreshPresentationTests: XCTestCase {
         let antigravity = ProviderUsage(provider: "antigravity", fetchedAt: now,
             windows: [window("agy-gemini-5h", "5시간", 35, group: "Gemini"),
                       window("agy-gemini-week", "1주일", 20, group: "Gemini"),
-                      window("agy-external-5h", "5시간", 90, group: "Claude / GPT"),
-                      window("agy-external-week", "1주일", 10, group: "Claude / GPT"),
                       window("agy-argon-week", "1주일", 45, group: "Gemini 4 Argon")])
         var grok = ProviderUsage(provider: "grok")
         grok.refreshState = .queued
         let cases = [codex, claude, antigravity, grok]
         let rows = cases.map { CompactUsageView.quotaRows($0, at: now) }
-        XCTAssertEqual(rows.map(\.count), [3, 3, 5, 0])
+        XCTAssertEqual(rows.map(\.count), [3, 3, 3, 0])
         XCTAssertEqual(rows[0].map(\.label), ["5시간", "1주일", "Spark · 5시간"])
         XCTAssertEqual(rows[1].map(\.label), ["공통 · 5시간", "공통 · 1주일", "Fable 전용 · 1주일"])
         XCTAssertEqual(rows[1].map(\.barFraction), [0.30, 0.60, 0.70])
-        XCTAssertEqual(rows[2].map(\.label), ["Gemini · 5시간", "Gemini · 1주일", "외부 모델 · 5시간",
-                                              "외부 모델 · 1주일", "Gemini 4 Argon · 1주일"])
+        XCTAssertEqual(rows[2].map(\.label), ["5시간", "1주일", "Gemini 4 Argon · 1주일"],
+                       "The card is titled Gemini, so its own pool needs no prefix; another Gemini pool keeps its name")
 
         let model = AppModel(keepAwake: KeepAwake(defaults: nil), defaults: nil)
         model.updateUsage(cases, statusText: "확인 완료")
