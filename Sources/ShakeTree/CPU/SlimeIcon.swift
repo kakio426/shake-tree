@@ -31,7 +31,7 @@ enum SlimeIcon {
         for eyeX: CGFloat in [8.0, 14.0] {
             switch face {
             case .awake:
-                path.addEllipse(in: CGRect(x: eyeX - 1.15, y: 8.0 - 1.65, width: 2.3, height: 3.3))
+                path.addEllipse(in: CGRect(x: eyeX - 2.3, y: 4.7, width: 4.6, height: 6.6))
             case .sleeping:
                 addClosedEye(to: path, centerX: eyeX, y: 8.3)
             }
